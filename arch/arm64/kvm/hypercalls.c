@@ -341,7 +341,9 @@ static void kvm_gpa_to_hpa(struct kvm_vcpu *vcpu, u64 *val)
 		 * VM and device both hold the containing session alive.
 		 * A replaced memslot must not drop an older exposed PFN.
 		 */
+		mutex_lock(&kvm->arch.gpu_session_lock);
 		ret = pmthor_gpu_track_pfn(&kvm->arch.gpu_session, pfn);
+		mutex_unlock(&kvm->arch.gpu_session_lock);
 		if (ret) {
 			kvm_release_pfn_clean(pfn);
 			if (ret != -EBUSY) {

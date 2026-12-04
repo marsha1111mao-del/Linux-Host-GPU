@@ -56,6 +56,34 @@ struct kvm_irq_pass {
 	__u64 irq_config; //level or edge
 };
 
+#define KVM_ARM_GPU_CONTEXT_VERSION 1U
+#define KVM_ARM_GPU_CONTEXT_CREATE 0U
+#define KVM_ARM_GPU_CONTEXT_RESUME 1U
+#define KVM_ARM_GPU_CONTEXT_PARK 2U
+#define KVM_ARM_GPU_CONTEXT_RETIRE 3U
+#define KVM_ARM_GPU_CONTEXT_QUERY 4U
+#define KVM_ARM_GPU_CONTEXT_RECOVER 5U
+#define KVM_ARM_GPU_CONTEXT_LOST 1U
+
+/* VM-fd interface. RD identity is derived by KVM, never supplied by userspace.
+ * Zero status/phase/value/flags/reserved fields on input. QUERY epoch zero
+ * reads the authoritative current generation after a lost action response.
+ */
+struct kvm_arm_gpu_context {
+	__u32 version;
+	__u32 action;
+	__u32 epoch;
+	__u32 check_interval;
+	__u32 reset_interval;
+	__u32 selector;
+	__u32 status;
+	__u32 phase;
+	__u64 value;
+	__u32 flags;
+	__u32 reserved0;
+	__u64 reserved[2];
+};
+
 /*
  * The bit 0 ~ bit 15 of kvm_userspace_memory_region::flags are visible for
  * userspace, other bits are reserved for kvm internal use which are defined
@@ -1276,6 +1304,7 @@ struct kvm_vfio_spapr_tce {
 #define KVM_ARM_GET_REG_WRITABLE_MASKS _IOR(KVMIO, 0xb6, struct reg_mask_range)
 #define KVM_SET_MMIO_REGION _IOR(KVMIO, 0xb7, struct kvm_mmio_region)
 #define KVM_SET_IRQ_PASS _IOR(KVMIO, 0xb8, struct kvm_irq_pass)
+#define KVM_ARM_GPU_CONTEXT _IOWR(KVMIO, 0xb9, struct kvm_arm_gpu_context)
 /* ioctl for vm fd */
 #define KVM_CREATE_DEVICE _IOWR(KVMIO, 0xe0, struct kvm_create_device)
 

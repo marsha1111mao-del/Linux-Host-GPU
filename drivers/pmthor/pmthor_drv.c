@@ -23,6 +23,7 @@
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 #include <linux/arm-smccc.h>
+#include <linux/kvm.h>
 
 #include "pmthor_drv.h"
 #include <asm/rmi_smc.h>
@@ -38,7 +39,61 @@ struct pmthor_gpu_session {
 	unsigned long pfn_count;
 	unsigned int vm_refs;
 	struct device *dev;
+	struct pmthor_device *ptdev;
+	struct mm_struct *owner_mm;
+	phys_addr_t rd;
+	u32 epoch;
+	u32 resumed_from;
+	u32 phase;
+	u32 check_interval;
+	u32 reset_interval;
+	bool native;
+	bool uncertain;
+	bool retired;
+	bool state_lost;
+	bool file_open;
 };
+
+enum pmthor_native_phase {
+	PMTHOR_NATIVE_UNUSED,
+	PMTHOR_NATIVE_PARKED,
+	PMTHOR_NATIVE_ACTIVE,
+	PMTHOR_NATIVE_UNCERTAIN
+};
+
+static int pmthor_native_retire_locked(struct pmthor_gpu_session *session);
+
+static void pmthor_device_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct pmthor_device, refcount));
+}
+
+static void pmthor_device_put(void *data)
+{
+	struct pmthor_device *ptdev = data;
+
+	kref_put(&ptdev->refcount, pmthor_device_free);
+}
+
+static struct pmthor_gpu_session *pmthor_session_alloc(struct pmthor_device *ptdev)
+{
+	struct pmthor_gpu_session *session;
+
+	if (!try_module_get(THIS_MODULE))
+		return NULL;
+	session = kzalloc(sizeof(*session), GFP_KERNEL_ACCOUNT);
+	if (!session) {
+		module_put(THIS_MODULE);
+		return NULL;
+	}
+	xa_init(&session->pfns);
+	session->dev = get_device(ptdev->dev);
+	session->ptdev = ptdev;
+	session->owner_mm = current->mm;
+	mmgrab(session->owner_mm);
+	kref_get(&ptdev->refcount);
+	return session;
+}
 
 static int pmthor_rmi_pm_call(struct pmthor_device *ptdev,
 			     unsigned int operation, unsigned long argument,
@@ -75,6 +130,12 @@ int pmthor_gpu_bind_vm(struct pmthor_gpu_session **vm_session)
 		goto out_owner;
 	}
 	session = ptdev->gpu_session;
+	if (!session || (session->native &&
+	    (session->phase != PMTHOR_NATIVE_ACTIVE || session->uncertain ||
+	     session->retired || session->state_lost))) {
+		ret = -EIO;
+		goto out_owner;
+	}
 	if (*vm_session && *vm_session != session) {
 		ret = -EPERM;
 		goto out_owner;
@@ -105,16 +166,16 @@ static int pmthor_gpu_quiesce_coordinated(struct pmthor_device *ptdev,
 }
 
 /* Caller has reset the GPU after both the device and all VMs stopped. */
-static void pmthor_gpu_session_release(struct pmthor_device *ptdev)
+static void pmthor_gpu_session_free(struct pmthor_device *ptdev,
+				    struct pmthor_gpu_session *session)
 {
-	struct pmthor_gpu_session *session = ptdev->gpu_session;
 	unsigned long pfn, released = 0;
 	void *entry;
 
 	lockdep_assert_held(&ptdev->owner_lock);
 	if (!session)
 		return;
-	if (WARN_ON_ONCE(ptdev->opened || session->vm_refs))
+	if (WARN_ON_ONCE(session->file_open || session->vm_refs))
 		return;
 
 	xa_for_each(&session->pfns, pfn, entry) {
@@ -133,9 +194,25 @@ static void pmthor_gpu_session_release(struct pmthor_device *ptdev)
 	xa_destroy(&session->pfns);
 	dev_info(session->dev, "pmthor: released GPU page references=%lu\n",
 		 released);
-	ptdev->gpu_session = NULL;
+	if (ptdev->gpu_session == session) {
+		ptdev->gpu_session = NULL;
+		ptdev->owner_mm = NULL;
+		ptdev->opened = false;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(ptdev->native_sessions); i++) {
+		if (ptdev->native_sessions[i] == session)
+			ptdev->native_sessions[i] = NULL;
+	}
+	mmdrop(session->owner_mm);
 	put_device(session->dev);
 	kfree(session);
+	pmthor_device_put(ptdev);
+	module_put(THIS_MODULE);
+}
+
+static void pmthor_gpu_session_release(struct pmthor_device *ptdev)
+{
+	pmthor_gpu_session_free(ptdev, ptdev->gpu_session);
 }
 
 void pmthor_gpu_put_vm_session(struct pmthor_gpu_session *session)
@@ -151,6 +228,17 @@ void pmthor_gpu_put_vm_session(struct pmthor_gpu_session *session)
 	if (!ptdev || ptdev->dev != session->dev)
 		goto out_registry;
 	mutex_lock(&ptdev->owner_lock);
+	if (session->native) {
+		if (WARN_ON_ONCE(!session->vm_refs))
+			goto out_owner;
+		ret = pmthor_native_retire_locked(session);
+		session->vm_refs--;
+		if (ret)
+			session->uncertain = true;
+		if (!ret && !session->vm_refs && !session->file_open)
+			pmthor_gpu_session_free(ptdev, session);
+		goto out_owner;
+	}
 	if (WARN_ON_ONCE(ptdev->gpu_session != session || !session->vm_refs))
 		goto out_owner;
 	session->vm_refs--;
@@ -194,6 +282,12 @@ int pmthor_gpu_track_pfn(struct pmthor_gpu_session **vm_session,
 		goto out_owner;
 	}
 	session = ptdev->gpu_session;
+	if (!session || (session->native &&
+	    (session->phase != PMTHOR_NATIVE_ACTIVE || session->uncertain ||
+	     session->retired || session->state_lost))) {
+		ret = -EIO;
+		goto out_owner;
+	}
 	if (*vm_session && *vm_session != session) {
 		ret = -EPERM;
 		goto out_owner;
@@ -330,7 +424,7 @@ static void pmthor_irq_release_session(struct pmthor_irq *irq)
 	pmthor_irq_release_trigger(irq);
 }
 
-static int pmthor_vfio_irq_release_session(struct pmthor_device *ptdev)
+static void pmthor_irq_detach_all(struct pmthor_device *ptdev)
 {
 	struct pmthor_irq *irqs[3] = { &ptdev->job_irq, &ptdev->mmu_irq,
 				       &ptdev->gpu_irq };
@@ -339,10 +433,305 @@ static int pmthor_vfio_irq_release_session(struct pmthor_device *ptdev)
 		if (irqs[i]->irq >= 0)
 			pmthor_irq_release_session(irqs[i]);
 	}
+}
 
+static int pmthor_vfio_irq_release_session(struct pmthor_device *ptdev)
+{
+	pmthor_irq_detach_all(ptdev);
 	return pmthor_gpu_quiesce_coordinated(ptdev, "session release",
 					     !ptdev->gpu_session || !ptdev->gpu_session->vm_refs);
 }
+
+static void pmthor_native_clear_owner(struct pmthor_gpu_session *session)
+{
+	struct pmthor_device *ptdev = session->ptdev;
+
+	if (ptdev->gpu_session != session)
+		return;
+	ptdev->gpu_session = NULL;
+	ptdev->owner_mm = NULL;
+	ptdev->opened = false;
+}
+
+static int pmthor_native_smc_locked(struct pmthor_gpu_session *session,
+				     struct kvm_arm_gpu_context *request)
+{
+	struct arm_smccc_res reply;
+	unsigned int selector = request->action == KVM_ARM_GPU_CONTEXT_QUERY ?
+		request->selector : request->check_interval;
+	unsigned long packed = (unsigned long)request->epoch << 32U;
+	u32 status, phase;
+
+	lockdep_assert_held(&session->ptdev->owner_lock);
+	packed |= request->action | ((unsigned long)selector << 8U) |
+		  ((unsigned long)request->reset_interval << 16U);
+	arm_smccc_1_1_smc(SMC_RMI_OPENCCA_GPU_PM, RMI_OPENCCA_GPU_NATIVE_CONTEXT,
+			  session->rd, packed, 0, 0, 0, 0, &reply);
+	status = reply.a1 & 255UL;
+	phase = (reply.a1 >> 8U) & 255UL;
+	if ((reply.a0 != RMI_SUCCESS && reply.a0 != RMI_ERROR_INPUT) ||
+	    (reply.a1 & ~0x1ffffUL) || status > 6U || phase > PMTHOR_NATIVE_UNCERTAIN ||
+	    reply.a2 > U32_MAX || ((reply.a0 == RMI_SUCCESS) != (status == 0U)) ||
+	    (reply.a0 == RMI_SUCCESS && request->action != KVM_ARM_GPU_CONTEXT_RETIRE &&
+	     (!reply.a2 || phase == PMTHOR_NATIVE_UNUSED)) ||
+	    (reply.a0 == RMI_SUCCESS && request->action == KVM_ARM_GPU_CONTEXT_RETIRE &&
+	     (reply.a2 || phase != PMTHOR_NATIVE_UNUSED)) ||
+	    (reply.a0 == RMI_SUCCESS && request->action == KVM_ARM_GPU_CONTEXT_RESUME &&
+	     phase != PMTHOR_NATIVE_ACTIVE) ||
+	    (reply.a0 == RMI_SUCCESS &&
+	     (request->action == KVM_ARM_GPU_CONTEXT_PARK ||
+	      request->action == KVM_ARM_GPU_CONTEXT_RECOVER) && phase != PMTHOR_NATIVE_PARKED)) {
+		session->uncertain = true;
+		request->status = 255U;
+		request->phase = PMTHOR_NATIVE_UNCERTAIN;
+		request->epoch = session->epoch;
+		return -EPROTO;
+	}
+	request->status = status;
+	request->phase = phase;
+	request->epoch = reply.a2;
+	request->flags = (reply.a1 >> 16U) & KVM_ARM_GPU_CONTEXT_LOST;
+	request->value = reply.a3;
+	if (reply.a2) {
+		session->epoch = reply.a2;
+		session->phase = phase;
+		session->state_lost |= request->flags & KVM_ARM_GPU_CONTEXT_LOST;
+		session->uncertain = phase == PMTHOR_NATIVE_UNCERTAIN;
+	}
+	if (session->state_lost)
+		request->flags |= KVM_ARM_GPU_CONTEXT_LOST;
+	switch (status) {
+	case 0: return 0;
+	case 1: return -EINVAL;
+	case 2: return -ESTALE;
+	case 3: return -EBUSY;
+	case 4: return -EOPNOTSUPP;
+	case 5: return -EIO;
+	case 6: return -EOVERFLOW;
+	default: return -EPROTO;
+	}
+}
+
+static int pmthor_native_retire_locked(struct pmthor_gpu_session *session)
+{
+	struct pmthor_device *ptdev = session->ptdev;
+	struct kvm_arm_gpu_context request = {
+		.version = KVM_ARM_GPU_CONTEXT_VERSION,
+		.action = KVM_ARM_GPU_CONTEXT_QUERY,
+	};
+	int ret;
+
+	if (session->retired)
+		return 0;
+	/* A last-VM failure retains pins, but the RD can later be retired by
+	 * RMM teardown. Never query a possibly recycled RD from an old fd.
+	 */
+	if (!session->vm_refs)
+		return -EIO;
+	if (ptdev->removing)
+		return -ENODEV;
+	if (ptdev->gpu_session == session)
+		pmthor_irq_detach_all(ptdev);
+	ret = pmthor_native_smc_locked(session, &request);
+	if (ret) {
+		/* A failed initial CREATE cannot have exposed RAM or MMIO. Its
+		 * parked metadata, if any, is also retired by RMM RD destruction.
+		 */
+		if (!session->epoch && !session->pfn_count && !session->file_open &&
+		    (ret == -EINVAL || ret == -EOPNOTSUPP)) {
+			session->retired = true;
+			pmthor_native_clear_owner(session);
+			return 0;
+		}
+		return ret;
+	}
+	if (session->phase == PMTHOR_NATIVE_ACTIVE || session->phase == PMTHOR_NATIVE_UNCERTAIN) {
+		if (ptdev->gpu_session && ptdev->gpu_session != session)
+			return -EPROTO;
+		request = (struct kvm_arm_gpu_context) {
+			.version = KVM_ARM_GPU_CONTEXT_VERSION,
+			.action = KVM_ARM_GPU_CONTEXT_RECOVER,
+			.epoch = session->epoch,
+		};
+		ret = pmthor_native_smc_locked(session, &request);
+		if (ret)
+			return ret;
+	}
+	if (session->phase != PMTHOR_NATIVE_PARKED)
+		return -EPROTO;
+	pmthor_native_clear_owner(session);
+	request = (struct kvm_arm_gpu_context) {
+		.version = KVM_ARM_GPU_CONTEXT_VERSION,
+		.action = KVM_ARM_GPU_CONTEXT_RETIRE,
+		.epoch = session->epoch,
+	};
+	ret = pmthor_native_smc_locked(session, &request);
+	if (!ret) {
+		session->retired = true;
+		session->phase = PMTHOR_NATIVE_UNUSED;
+	}
+	return ret;
+}
+
+bool pmthor_gpu_session_native(struct pmthor_gpu_session *session)
+{
+	return session && session->native;
+}
+EXPORT_SYMBOL_GPL(pmthor_gpu_session_native);
+
+int pmthor_gpu_prepare_vm_release(struct pmthor_gpu_session *session)
+{
+	struct pmthor_device *ptdev;
+	int ret = 0;
+
+	if (!session || !session->native)
+		return 0;
+	ptdev = session->ptdev;
+	mutex_lock(&pmthor_registry_lock);
+	mutex_lock(&ptdev->owner_lock);
+	ret = pmthor_native_retire_locked(session);
+	mutex_unlock(&ptdev->owner_lock);
+	mutex_unlock(&pmthor_registry_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pmthor_gpu_prepare_vm_release);
+
+int pmthor_gpu_native_context(struct pmthor_gpu_session **vm_session,
+			      phys_addr_t rd, struct kvm_arm_gpu_context *request)
+{
+	struct pmthor_gpu_session *session;
+	struct pmthor_device *ptdev;
+	unsigned int slot;
+	u32 previous_epoch;
+	bool allocated = false;
+	int ret = -ENODEV;
+
+	BUILD_BUG_ON(sizeof(*request) != 64U);
+	if (!rd || !IS_ALIGNED(rd, PAGE_SIZE) || !current->mm ||
+	    request->version != KVM_ARM_GPU_CONTEXT_VERSION ||
+	    request->action > KVM_ARM_GPU_CONTEXT_RECOVER ||
+	    request->status || request->phase || request->flags || request->value ||
+	    request->reserved0 || request->reserved[0] || request->reserved[1])
+		return -EINVAL;
+	if (request->action == KVM_ARM_GPU_CONTEXT_CREATE) {
+		if (request->epoch || request->selector || !request->check_interval ||
+		    request->check_interval > 255U || !request->reset_interval ||
+		    request->reset_interval > 255U)
+			return -EINVAL;
+	} else if (request->check_interval || request->reset_interval ||
+		   (request->action == KVM_ARM_GPU_CONTEXT_QUERY ? request->selector > 11U :
+								 request->selector != 0U)) {
+		return -EINVAL;
+	}
+	mutex_lock(&pmthor_registry_lock);
+	ptdev = pmthor_registered_gpu;
+	if (!ptdev)
+		goto out_registry;
+	mutex_lock(&ptdev->owner_lock);
+	session = *vm_session;
+	if (ptdev->removing)
+		goto out_owner;
+	if (session && (!session->native || session->ptdev != ptdev ||
+			 session->rd != rd || !session->vm_refs || session->owner_mm != current->mm)) {
+		ret = -EPERM;
+		goto out_owner;
+	}
+	if (!session) {
+		if (request->action != KVM_ARM_GPU_CONTEXT_CREATE) {
+			ret = -ENOENT;
+			goto out_owner;
+		}
+		if (ptdev->gpu_session && !ptdev->gpu_session->native) {
+			if (ptdev->opened || ptdev->gpu_session->vm_refs) {
+				ret = -EBUSY;
+				goto out_owner;
+			}
+			ret = pmthor_gpu_quiesce_coordinated(ptdev, "native reserve", true);
+			if (ret)
+				goto out_owner;
+			pmthor_gpu_session_release(ptdev);
+		}
+		for (slot = 0; slot < ARRAY_SIZE(ptdev->native_sessions); slot++) {
+			if (!ptdev->native_sessions[slot])
+				break;
+		}
+		if (slot == ARRAY_SIZE(ptdev->native_sessions)) {
+			ret = -ENOSPC;
+			goto out_owner;
+		}
+		session = pmthor_session_alloc(ptdev);
+		if (!session) {
+			ret = -ENOMEM;
+			goto out_owner;
+		}
+		session->native = true;
+		session->rd = rd;
+		session->vm_refs = 1;
+		session->check_interval = request->check_interval;
+		session->reset_interval = request->reset_interval;
+		ptdev->native_sessions[slot] = session;
+		*vm_session = session;
+		allocated = true;
+	}
+	if (session->retired) {
+		ret = -ENODEV;
+		goto out_owner;
+	}
+	if (request->action == KVM_ARM_GPU_CONTEXT_CREATE) {
+		if (request->check_interval != session->check_interval ||
+		    request->reset_interval != session->reset_interval) {
+			ret = -EINVAL;
+			goto out_owner;
+		}
+	} else if (request->action != KVM_ARM_GPU_CONTEXT_QUERY &&
+		   (!request->epoch || (request->epoch != session->epoch &&
+		    !(request->action == KVM_ARM_GPU_CONTEXT_RESUME &&
+		      request->epoch == session->resumed_from)))) {
+		ret = -ESTALE;
+		goto out_owner;
+	}
+	if (request->action == KVM_ARM_GPU_CONTEXT_RESUME) {
+		if ((ptdev->gpu_session && ptdev->gpu_session != session) ||
+		    (session->file_open && session->phase != PMTHOR_NATIVE_ACTIVE)) {
+			ret = -EBUSY;
+			goto out_owner;
+		}
+		/* Reserve the physical session before an action that may succeed
+		 * even if its reply is malformed. Keep this reservation on doubt.
+		 */
+		ptdev->gpu_session = session;
+		ptdev->owner_mm = session->owner_mm;
+	}
+	if ((request->action == KVM_ARM_GPU_CONTEXT_PARK ||
+	     request->action == KVM_ARM_GPU_CONTEXT_RECOVER) && ptdev->gpu_session == session)
+		pmthor_irq_detach_all(ptdev);
+	previous_epoch = session->epoch;
+	ret = pmthor_native_smc_locked(session, request);
+	if (!ret && request->action == KVM_ARM_GPU_CONTEXT_RESUME &&
+	    session->epoch != previous_epoch)
+		session->resumed_from = previous_epoch;
+	if (!ret && request->action == KVM_ARM_GPU_CONTEXT_RETIRE) {
+		session->retired = true;
+		session->phase = PMTHOR_NATIVE_UNUSED;
+		pmthor_native_clear_owner(session);
+	} else if (!session->uncertain && session->phase == PMTHOR_NATIVE_PARKED) {
+		if (ptdev->gpu_session == session)
+			pmthor_irq_detach_all(ptdev);
+		pmthor_native_clear_owner(session);
+	}
+	if (ret && allocated && !session->epoch && !session->uncertain &&
+	    !session->pfn_count && !session->file_open) {
+		session->vm_refs = 0;
+		*vm_session = NULL;
+		pmthor_gpu_session_free(ptdev, session);
+	}
+out_owner:
+	mutex_unlock(&ptdev->owner_lock);
+out_registry:
+	mutex_unlock(&pmthor_registry_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pmthor_gpu_native_context);
 
 static int pmthor_vfio_irq_cleanup(struct pmthor_device *ptdev)
 {
@@ -704,10 +1093,10 @@ static int pmthor_set_irq_unmask(struct pmthor_irq *irq, int fd)
 
 /* ====================== IOCTL 处理 ====================== */
 
-static long pmthor_misc_ioctl(struct file *file, unsigned int cmd,
-			      unsigned long arg)
+static long pmthor_misc_ioctl_locked(struct pmthor_gpu_session *session,
+				    unsigned int cmd, unsigned long arg)
 {
-	struct pmthor_device *ptdev = file->private_data;
+	struct pmthor_device *ptdev = session->ptdev;
 	struct vfio_irq_set hdr;
 	struct pmthor_irq *irq;
 	int32_t fd = -1;
@@ -718,6 +1107,13 @@ static long pmthor_misc_ioctl(struct file *file, unsigned int cmd,
 		return -EFAULT;
 
 	if (hdr.flags & VFIO_IRQ_CLEAN) {
+		if (session->native) {
+			if (ptdev->gpu_session == session)
+				pmthor_irq_detach_all(ptdev);
+			return 0;
+		}
+		if (ptdev->gpu_session != session || !ptdev->opened)
+			return -EPERM;
 		dev_dbg(ptdev->dev, "pmthor: clean irq session\n");
 		return pmthor_vfio_irq_release_session(ptdev);
 	}
@@ -732,8 +1128,11 @@ static long pmthor_misc_ioctl(struct file *file, unsigned int cmd,
 	if (hdr.count != 1) {
 		if (!hdr.count &&
 		    (hdr.flags & VFIO_IRQ_SET_ACTION_TYPE_MASK) ==
-			    VFIO_IRQ_SET_ACTION_TRIGGER)
+			    VFIO_IRQ_SET_ACTION_TRIGGER) {
+			if (session->native && ptdev->gpu_session != session)
+				return 0;
 			return pmthor_set_trigger(irq, -1);
+		}
 		return -EINVAL;
 	}
 
@@ -741,6 +1140,16 @@ static long pmthor_misc_ioctl(struct file *file, unsigned int cmd,
 		if (copy_from_user(&fd, (void __user *)(arg + sizeof(hdr)),
 				   sizeof(fd)))
 			return -EFAULT;
+	}
+	if (ptdev->gpu_session != session || !ptdev->opened ||
+	    (session->native && (session->phase != PMTHOR_NATIVE_ACTIVE ||
+				 session->uncertain || session->retired || session->state_lost))) {
+		/* Cleanup of a parked old FD is idempotent and cannot alter the
+		 * new owner's trigger or resample eventfds.
+		 */
+		if (session->native && (hdr.flags & VFIO_IRQ_SET_DATA_EVENTFD) && fd < 0)
+			return 0;
+		return -EPERM;
 	}
 
 	switch (hdr.flags & VFIO_IRQ_SET_ACTION_TYPE_MASK) {
@@ -760,12 +1169,26 @@ static long pmthor_misc_ioctl(struct file *file, unsigned int cmd,
 	return -EINVAL;
 }
 
-static int pmthor_misc_open(struct inode *inode, struct file *file)
+static long pmthor_misc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	/* file->private_data 在 open 被调用时指向的是 misc_register 注册的 struct miscdevice */
-	struct miscdevice *misc = file->private_data;
-	struct pmthor_device *ptdev =
-		container_of(misc, struct pmthor_device, miscdev);
+	struct pmthor_gpu_session *session = file->private_data;
+	struct pmthor_device *ptdev = session->ptdev;
+	long ret;
+
+	mutex_lock(&ptdev->owner_lock);
+	if (ptdev->removing)
+		ret = -ENODEV;
+	else if (session->owner_mm != current->mm)
+		ret = -EPERM;
+	else
+		ret = pmthor_misc_ioctl_locked(session, cmd, arg);
+	mutex_unlock(&ptdev->owner_lock);
+	return ret;
+}
+
+static int pmthor_open_session(struct pmthor_device *ptdev, struct file *file,
+			       bool native)
+{
 	struct pmthor_gpu_session *session;
 	int ret = 0;
 
@@ -773,6 +1196,29 @@ static int pmthor_misc_open(struct inode *inode, struct file *file)
 		return -EINVAL;
 
 	mutex_lock(&ptdev->owner_lock);
+	if (ptdev->removing) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (native) {
+		session = ptdev->gpu_session;
+		if (!session || !session->native || session->owner_mm != current->mm ||
+		    session->phase != PMTHOR_NATIVE_ACTIVE || session->uncertain ||
+		    session->retired || session->state_lost || session->file_open || ptdev->opened) {
+			ret = -EBUSY;
+			goto out_unlock;
+		}
+		session->file_open = true;
+		ptdev->opened = true;
+		file->private_data = session;
+		goto out_unlock;
+	}
+	for (unsigned int i = 0; i < ARRAY_SIZE(ptdev->native_sessions); i++) {
+		if (ptdev->native_sessions[i]) {
+			ret = -EBUSY;
+			goto out_unlock;
+		}
+	}
 	if (ptdev->opened ||
 	    (ptdev->gpu_session && ptdev->gpu_session->vm_refs)) {
 		ret = -EBUSY;
@@ -785,52 +1231,102 @@ static int pmthor_misc_open(struct inode *inode, struct file *file)
 
 	/* A failed reset at a previous close kept its references fail-closed. */
 	pmthor_gpu_session_release(ptdev);
-	session = kzalloc(sizeof(*session), GFP_KERNEL_ACCOUNT);
+	session = pmthor_session_alloc(ptdev);
 	if (!session) {
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
-	xa_init(&session->pfns);
-	session->dev = get_device(ptdev->dev);
+	session->file_open = true;
 	ptdev->gpu_session = session;
-	ptdev->owner_mm = current->mm;
-	mmgrab(ptdev->owner_mm);
+	ptdev->owner_mm = session->owner_mm;
 	WRITE_ONCE(ptdev->opened, true);
 
 	dev_dbg(ptdev->dev, "pmthor: /dev/pmthor opened\n");
-	file->private_data = ptdev;
+	file->private_data = session;
 out_unlock:
 	mutex_unlock(&ptdev->owner_lock);
 	return ret;
 }
 
+static int pmthor_misc_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct pmthor_device *ptdev = container_of(misc, struct pmthor_device, miscdev);
+
+	return pmthor_open_session(ptdev, file, false);
+}
+
+static int pmthor_native_misc_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct pmthor_device *ptdev = container_of(misc, struct pmthor_device, native_miscdev);
+
+	return pmthor_open_session(ptdev, file, true);
+}
+
 static int pmthor_misc_release(struct inode *inode, struct file *file)
 {
-	struct pmthor_device *ptdev = file->private_data;
-	struct pmthor_gpu_session *session;
-	int ret;
+	struct pmthor_gpu_session *session = file->private_data;
+	struct pmthor_device *ptdev = session->ptdev;
+	struct device *dev = get_device(ptdev->dev);
+	int ret = 0;
 
+	kref_get(&ptdev->refcount);
 	mutex_lock(&ptdev->owner_lock);
-	session = ptdev->gpu_session;
+	if (ptdev->removing) {
+		session->file_open = false;
+		if (session->native && session->retired && !session->vm_refs)
+			pmthor_gpu_session_free(ptdev, session);
+		goto out_unlock;
+	}
+	if (session->native) {
+		if (ptdev->gpu_session == session) {
+			if (session->vm_refs)
+				ret = pmthor_native_retire_locked(session);
+			else {
+				pmthor_irq_detach_all(ptdev);
+				ret = -EIO;
+			}
+		}
+		session->file_open = false;
+		if (ptdev->gpu_session == session) {
+			ptdev->opened = false;
+			ptdev->owner_mm = NULL;
+		}
+		if (!ret && session->retired && !session->vm_refs)
+			pmthor_gpu_session_free(ptdev, session);
+		goto out_unlock;
+	}
 	ret = pmthor_vfio_irq_release_session(ptdev);
 	dev_info(ptdev->dev,
 		 "pmthor: GPU session closed pages=%lu vm_refs=%u\n",
 		 session->pfn_count, session->vm_refs);
-	mmdrop(ptdev->owner_mm);
+	session->file_open = false;
 	ptdev->owner_mm = NULL;
 	WRITE_ONCE(ptdev->opened, false);
 	/* A live VM keeps the session exclusive and requires another reset. */
 	if (!ret && !session->vm_refs)
 		pmthor_gpu_session_release(ptdev);
+out_unlock:
 	mutex_unlock(&ptdev->owner_lock);
 
-	dev_dbg(ptdev->dev, "pmthor: /dev/pmthor released\n");
+	dev_dbg(dev, "pmthor: device fd released\n");
+	put_device(dev);
+	pmthor_device_put(ptdev);
 	return ret;
 }
 
 static const struct file_operations pmthor_misc_fops = {
 	.owner = THIS_MODULE,
 	.open = pmthor_misc_open,
+	.release = pmthor_misc_release,
+	.unlocked_ioctl = pmthor_misc_ioctl,
+	.compat_ioctl = pmthor_misc_ioctl,
+};
+
+static const struct file_operations pmthor_native_misc_fops = {
+	.owner = THIS_MODULE,
+	.open = pmthor_native_misc_open,
 	.release = pmthor_misc_release,
 	.unlocked_ioctl = pmthor_misc_ioctl,
 	.compat_ioctl = pmthor_misc_ioctl,
@@ -902,9 +1398,13 @@ static int pmthor_probe(struct platform_device *pdev)
 
 	pr_info("pmthor: probe starting...\n");
 
-	ptdev = devm_kzalloc(&pdev->dev, sizeof(*ptdev), GFP_KERNEL);
+	ptdev = kzalloc(sizeof(*ptdev), GFP_KERNEL);
 	if (!ptdev)
 		return -ENOMEM;
+	kref_init(&ptdev->refcount);
+	ret = devm_add_action_or_reset(&pdev->dev, pmthor_device_put, ptdev);
+	if (ret)
+		return ret;
 	ptdev->dev = &pdev->dev;
 	mutex_init(&ptdev->owner_lock);
 	platform_set_drvdata(pdev, ptdev);
@@ -968,6 +1468,16 @@ static int pmthor_probe(struct platform_device *pdev)
 		pmthor_vfio_irq_cleanup(ptdev);
 		goto err_power_off;
 	}
+	ptdev->native_miscdev.minor = MISC_DYNAMIC_MINOR;
+	ptdev->native_miscdev.name = "pmthor-context";
+	ptdev->native_miscdev.fops = &pmthor_native_misc_fops;
+	ptdev->native_miscdev.mode = 0666;
+	ret = misc_register(&ptdev->native_miscdev);
+	if (ret) {
+		misc_deregister(&ptdev->miscdev);
+		pmthor_vfio_irq_cleanup(ptdev);
+		goto err_power_off;
+	}
 
 	platform_set_drvdata(pdev, ptdev);
 	mutex_lock(&pmthor_registry_lock);
@@ -991,9 +1501,13 @@ static void pmthor_remove(struct platform_device *pdev)
 		return;
 
 	mutex_lock(&pmthor_registry_lock);
+	mutex_lock(&ptdev->owner_lock);
+	ptdev->removing = true;
 	pmthor_registered_gpu = NULL;
+	mutex_unlock(&ptdev->owner_lock);
 	mutex_unlock(&pmthor_registry_lock);
 	misc_deregister(&ptdev->miscdev);
+	misc_deregister(&ptdev->native_miscdev);
 	mutex_lock(&ptdev->owner_lock);
 	ret = pmthor_vfio_irq_cleanup(ptdev);
 	if (!ret && !ptdev->opened && ptdev->gpu_session &&
