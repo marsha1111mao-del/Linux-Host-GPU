@@ -8,6 +8,7 @@
 #include <linux/miscdevice.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
+#include <linux/kref.h>
 
 #define DRV_NAME "pmthor"
 
@@ -50,12 +51,16 @@ struct pmthor_irq {
 
 /* 设备结构 */
 struct pmthor_device {
+	struct kref refcount;
+	bool removing;
 	struct device *dev;
 	struct miscdevice miscdev; /* 必须包含这个，用于 container_of */
+	struct miscdevice native_miscdev;
 	struct mutex owner_lock;
 	bool opened;
 	struct mm_struct *owner_mm;
 	struct pmthor_gpu_session *gpu_session;
+	struct pmthor_gpu_session *native_sessions[4];
 	struct devfreq *devfreq;
 	struct regulator *sram_supply;
 	int opp_regulators;

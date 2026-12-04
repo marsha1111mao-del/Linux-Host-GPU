@@ -3,9 +3,13 @@
 
 #include <linux/arm-smccc.h>
 #include <linux/kvm_host.h>
+#include <linux/mm.h>
 #include <linux/pmthor_gpu.h>
+#include <linux/slab.h>
 
 #include <asm/kvm_emulate.h>
+/* OpenCCA normal-VM sharing HVCs. */
+#include <asm/kvm_opencca.h>
 
 #include <kvm/arm_hypercalls.h>
 #include <kvm/arm_psci.h>
@@ -124,6 +128,16 @@ static bool kvm_smccc_test_fw_bmap(struct kvm_vcpu *vcpu, u32 func_id)
 	case ARM_SMCCC_VENDOR_HYP_GPA_TO_HPA_FUNC_ID:
 		return test_bit(KVM_REG_ARM_VENDOR_HYP_BIT_GPA_TO_HPA,
 				&smccc_feat->vendor_hyp_bmap);
+	case ARM_SMCCC_VENDOR_HYP_OPENCCA_XSHM_FUNC_ID:
+	case ARM_SMCCC_VENDOR_HYP_OPENCCA_GPU_FUNC_ID:
+		return test_bit(KVM_REG_ARM_VENDOR_HYP_BIT_FUNC_FEAT,
+				&smccc_feat->vendor_hyp_bmap);
+	case ARM_SMCCC_VENDOR_HYP_OPENCCA_CLIENT_GPA_TO_HPA_FUNC_ID:
+		return test_bit(KVM_REG_ARM_VENDOR_HYP_BIT_GPA_TO_HPA,
+				&smccc_feat->vendor_hyp_bmap);
+		case ARM_SMCCC_VENDOR_HYP_OPENCCA_CLIENT_GPA_EXTENTS_FUNC_ID:
+			return test_bit(KVM_REG_ARM_VENDOR_HYP_BIT_GPA_TO_HPA,
+					&smccc_feat->vendor_hyp_bmap);
 	default:
 		return false;
 	}
@@ -312,6 +326,7 @@ static void kvm_gpa_to_hpa(struct kvm_vcpu *vcpu, u64 *val)
 
 		current_gpa = gpa_hpa_array[i];
 
+
 		/* GPA 对齐检查 */
 		if (current_gpa & ~PAGE_MASK) {
 			pr_err("[MZH]Unaligned GPA 0x%llx\n", current_gpa);
@@ -341,7 +356,9 @@ static void kvm_gpa_to_hpa(struct kvm_vcpu *vcpu, u64 *val)
 		 * VM and device both hold the containing session alive.
 		 * A replaced memslot must not drop an older exposed PFN.
 		 */
+		mutex_lock(&kvm->arch.gpu_session_lock);
 		ret = pmthor_gpu_track_pfn(&kvm->arch.gpu_session, pfn);
+		mutex_unlock(&kvm->arch.gpu_session_lock);
 		if (ret) {
 			kvm_release_pfn_clean(pfn);
 			if (ret != -EBUSY) {
@@ -359,6 +376,318 @@ static void kvm_gpa_to_hpa(struct kvm_vcpu *vcpu, u64 *val)
 
 out_unmap:
 	kvm_vcpu_unmap(vcpu, &map, true);
+}
+
+/*
+ * Translate a GPA array belonging to another (Client) VM into HPAs and pin
+ * the pages in the calling (Proxy) VM's GPU session. This is the only
+ * cross-VM memory primitive the normal-VM sharing path needs; the GPU
+ * driver logic itself stays in the Proxy's native panthor driver.
+ */
+static void kvm_client_gpa_to_hpa(struct kvm_vcpu *vcpu, u64 *val)
+{
+	struct kvm *client_kvm;
+	struct kvm_host_map map = { };
+	phys_addr_t gpa_array_gpa;
+	u32 client_vmid = smccc_get_arg1(vcpu);
+	u64 count = smccc_get_arg3(vcpu);
+	u64 *gpa_hpa_array;
+	u64 i;
+	int ret = 0;
+
+	gpa_array_gpa = smccc_get_arg2(vcpu);
+
+	if (count == 0 || count > KVM_GPA_TO_HPA_MAX_ENTRIES ||
+	    (gpa_array_gpa & 0x7) ||
+	    count > (PAGE_SIZE - offset_in_page(gpa_array_gpa)) / sizeof(*gpa_hpa_array)) {
+		val[0] = SMCCC_RET_INVALID_PARAMETER;
+		return;
+	}
+
+	client_kvm = kvm_opencca_vm_kvm(client_vmid);
+	if (!client_kvm) {
+		pr_err("opencca: client_gpa_to_hpa no client vmid=%u\n", client_vmid);
+		val[0] = SMCCC_RET_INVALID_PARAMETER;
+		return;
+	}
+
+	ret = kvm_vcpu_map(vcpu, gpa_array_gpa >> PAGE_SHIFT, &map);
+	if (ret || !kvm_vcpu_mapped(&map)) {
+		pr_err("opencca: client_gpa_to_hpa array map failed gpa=%pa ret=%d\n",
+		       &gpa_array_gpa, ret);
+		val[0] = SMCCC_RET_INVALID_PARAMETER;
+		kvm_put_kvm(client_kvm);
+		return;
+	}
+
+	gpa_hpa_array = map.hva + offset_in_page(gpa_array_gpa);
+
+
+	for (i = 0; i < count; i++) {
+		u64 current_gpa = gpa_hpa_array[i];
+		u64 hpa;
+		kvm_pfn_t pfn;
+
+		if (current_gpa & ~PAGE_MASK ||
+		    kvm_mem_is_private(client_kvm, current_gpa >> PAGE_SHIFT)) {
+			val[0] = SMCCC_RET_INVALID_PARAMETER;
+			goto out_unmap;
+		}
+
+		{
+			struct page *page;
+			unsigned long hva;
+			int locked = 1;
+			long pinned;
+			int srcu = srcu_read_lock(&client_kvm->srcu);
+
+			hva = gfn_to_hva(client_kvm, current_gpa >> PAGE_SHIFT);
+			if (kvm_is_error_hva(hva)) {
+				srcu_read_unlock(&client_kvm->srcu, srcu);
+				val[0] = SMCCC_RET_INVALID_PARAMETER;
+				goto out_unmap;
+			}
+			/* Unlike gfn_to_pfn_prot, this resolves the Client's HVA
+			 * in its own mm instead of the Proxy's current->mm. */
+			mmap_read_lock(client_kvm->mm);
+			pinned = get_user_pages_remote(client_kvm->mm, hva, 1,
+						       FOLL_WRITE, &page, &locked);
+			if (locked)
+				mmap_read_unlock(client_kvm->mm);
+			srcu_read_unlock(&client_kvm->srcu, srcu);
+			if (pinned != 1) {
+				val[0] = SMCCC_RET_INVALID_PARAMETER;
+				goto out_unmap;
+			}
+			pfn = page_to_pfn(page);
+		}
+
+		mutex_lock(&vcpu->kvm->arch.gpu_session_lock);
+		ret = pmthor_gpu_track_pfn(&vcpu->kvm->arch.gpu_session, pfn);
+		mutex_unlock(&vcpu->kvm->arch.gpu_session_lock);
+		if (ret) {
+			kvm_release_pfn_clean(pfn);
+			if (ret != -EBUSY) {
+				val[0] = SMCCC_RET_INVALID_PARAMETER;
+				goto out_unmap;
+			}
+		}
+
+		hpa = PFN_PHYS(pfn) | (current_gpa & ~PAGE_MASK);
+		gpa_hpa_array[i] = hpa;
+	}
+
+	val[0] = SMCCC_RET_SUCCESS;
+
+out_unmap:
+	kvm_vcpu_unmap(vcpu, &map, true);
+	kvm_put_kvm(client_kvm);
+}
+
+/*
+ * Translate a page-aligned extent descriptor array from another VM. The
+ * descriptor page is copied before its output area is rewritten. A single
+ * SRCU section covers memslot lookup; GUP is batched per memslot/VMA run.
+ * Successfully tracked pages retain the reference acquired by GUP until the
+ * pmthor session is torn down.
+ */
+static void kvm_client_gpa_to_hpa_extents(struct kvm_vcpu *vcpu, u64 *val)
+{
+	struct kvm_opencca_gpa_extent *descs = NULL;
+	struct kvm_host_map map = { };
+	struct kvm_memslots *slots;
+	struct kvm *client_kvm = NULL;
+	struct page **pages = NULL;
+	phys_addr_t desc_gpa = smccc_get_arg2(vcpu);
+	u32 client_vmid = smccc_get_arg1(vcpu);
+	u32 extent_count = smccc_get_arg3(vcpu);
+	u64 total_pages = 0;
+	u64 *out;
+	u32 i, out_index = 0;
+	int srcu = -1;
+	bool mmap_locked = false;
+	const char *reason = "descriptor";
+	int ret = 0;
+
+	val[0] = SMCCC_RET_INVALID_PARAMETER;
+	if (!extent_count || extent_count > KVM_OPENCCA_GPA_EXTENT_MAX ||
+	    (desc_gpa & ~PAGE_MASK))
+		return;
+
+	client_kvm = kvm_opencca_vm_kvm(client_vmid);
+	if (!client_kvm) {
+		pr_err("opencca: client_gpa_extents no client vmid=%u\n",
+		       client_vmid);
+		return;
+	}
+
+	ret = kvm_vcpu_map(vcpu, desc_gpa >> PAGE_SHIFT, &map);
+	if (ret || !kvm_vcpu_mapped(&map)) {
+		pr_err("opencca: client_gpa_extents descriptor map failed gpa=%pa ret=%d\n",
+		       &desc_gpa, ret);
+		goto out_put_kvm;
+	}
+
+	descs = kmalloc_array(extent_count, sizeof(*descs), GFP_KERNEL);
+	if (!descs)
+		goto out_unmap;
+	memcpy(descs, map.hva + offset_in_page(desc_gpa),
+	       extent_count * sizeof(*descs));
+
+	for (i = 0; i < extent_count; i++) {
+		if (!descs[i].count || descs[i].reserved ||
+		    descs[i].gpa & ~PAGE_MASK ||
+		    descs[i].gpa > U64_MAX -
+		    (((u64)descs[i].count - 1) << PAGE_SHIFT) ||
+		    descs[i].count >
+		    KVM_OPENCCA_GPA_EXTENT_MAX_PAGES - total_pages)
+			goto out_unmap;
+		total_pages += descs[i].count;
+	}
+
+	srcu = srcu_read_lock(&client_kvm->srcu);
+	slots = kvm_memslots(client_kvm);
+	for (i = 0; i < extent_count; i++) {
+		u64 gfn = descs[i].gpa >> PAGE_SHIFT;
+		u32 p;
+
+		for (p = 0; p < descs[i].count; p++) {
+			if (kvm_mem_is_private(client_kvm, gfn + p)) {
+				reason = "private-memory";
+				goto out_unlock;
+			}
+		}
+	}
+
+	pages = kvcalloc(total_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		reason = "page-array-alloc";
+		goto out_unlock;
+	}
+	out = map.hva + offset_in_page(desc_gpa);
+
+	for (i = 0; i < extent_count; i++) {
+		u64 gfn = descs[i].gpa >> PAGE_SHIFT;
+		u32 remaining = descs[i].count;
+
+		while (remaining) {
+			struct kvm_memory_slot *slot;
+			struct vm_area_struct *vma;
+			unsigned long hva;
+			u64 slot_pages, vma_pages;
+			u32 chunk, j;
+			bool writable = false;
+			int locked = 1;
+			long pinned;
+
+			slot = __gfn_to_memslot(slots, gfn);
+			if (!slot) {
+				reason = "memslot";
+				goto out_unlock;
+			}
+			slot_pages = slot->npages - (gfn - slot->base_gfn);
+			if (!slot_pages) {
+				reason = "empty-memslot";
+				goto out_unlock;
+			}
+			chunk = min_t(u64, remaining, slot_pages);
+			hva = gfn_to_hva_memslot_prot(slot, gfn, &writable);
+			if (kvm_is_error_hva(hva) || !writable) {
+				reason = "hva";
+				goto out_unlock;
+			}
+
+			if (!mmap_locked) {
+				mmap_read_lock(client_kvm->mm);
+				mmap_locked = true;
+			}
+			vma = find_vma(client_kvm->mm, hva);
+			if (!vma || vma->vm_start > hva) {
+				reason = "vma";
+				goto out_unlock;
+			}
+			vma_pages = (vma->vm_end - hva) >> PAGE_SHIFT;
+			if (!vma_pages) {
+				reason = "empty-vma";
+				goto out_unlock;
+			}
+			if (vma_pages < chunk)
+				chunk = vma_pages;
+
+			pinned = get_user_pages_remote(client_kvm->mm, hva, chunk,
+						       FOLL_WRITE,
+						       pages + out_index, &locked);
+			if (locked) {
+				mmap_read_unlock(client_kvm->mm);
+				mmap_locked = false;
+			}
+			if (pinned < 0) {
+				ret = (int)pinned;
+				reason = "gup-error";
+				goto out_unlock;
+			}
+			if (pinned != chunk) {
+				for (j = 0; j < pinned; j++)
+					put_page(pages[out_index + j]);
+				ret = -EFAULT;
+				reason = "gup-short";
+				goto out_unlock;
+			}
+
+			unsigned long dup[8] = { 0 };
+			u32 err_idx = chunk;
+
+			mutex_lock(&vcpu->kvm->arch.gpu_session_lock);
+			for (j = 0; j < chunk; j++) {
+				struct page *page = pages[out_index + j];
+				kvm_pfn_t pfn = page_to_pfn(page);
+
+				ret = pmthor_gpu_track_pfn(
+					&vcpu->kvm->arch.gpu_session, pfn);
+				if (ret == -EBUSY) {
+					set_bit(j, dup);
+					ret = 0;
+				} else if (ret) {
+					err_idx = j;
+					break;
+				}
+				out[out_index + j] = PFN_PHYS(pfn);
+			}
+			mutex_unlock(&vcpu->kvm->arch.gpu_session_lock);
+			for (j = 0; j < chunk; j++)
+				if (test_bit(j, dup))
+					put_page(pages[out_index + j]);
+			if (ret) {
+				put_page(pages[out_index + err_idx]);
+				reason = "track-pfn";
+				for (u32 k = err_idx + 1; k < chunk; k++)
+					put_page(pages[out_index + k]);
+				goto out_unlock;
+			}
+			out_index += chunk;
+			gfn += chunk;
+			remaining -= chunk;
+		}
+	}
+	val[0] = SMCCC_RET_SUCCESS;
+
+out_unlock:
+	if (val[0] != SMCCC_RET_SUCCESS)
+		pr_err("opencca: client_gpa_extents failed vmid=%u extents=%u pages=%llu out=%u reason=%s ret=%d\n",
+		       client_vmid, extent_count, total_pages, out_index,
+		       reason, ret);
+	if (mmap_locked)
+		mmap_read_unlock(client_kvm->mm);
+	if (srcu >= 0)
+		srcu_read_unlock(&client_kvm->srcu, srcu);
+	kvfree(pages);
+	kfree(descs);
+out_unmap:
+	if (kvm_vcpu_mapped(&map))
+		kvm_vcpu_unmap(vcpu, &map, true);
+out_put_kvm:
+	if (client_kvm)
+		kvm_put_kvm(client_kvm);
 }
 
 int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
@@ -470,6 +799,14 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 	case ARM_SMCCC_VENDOR_HYP_GPA_TO_HPA_FUNC_ID:
 		kvm_gpa_to_hpa(vcpu, val);
 		break;
+	case ARM_SMCCC_VENDOR_HYP_OPENCCA_XSHM_FUNC_ID:
+		return kvm_opencca_xshm_call(vcpu, val);
+	case ARM_SMCCC_VENDOR_HYP_OPENCCA_CLIENT_GPA_TO_HPA_FUNC_ID:
+		kvm_client_gpa_to_hpa(vcpu, val);
+		break;
+		case ARM_SMCCC_VENDOR_HYP_OPENCCA_CLIENT_GPA_EXTENTS_FUNC_ID:
+			kvm_client_gpa_to_hpa_extents(vcpu, val);
+			break;
 	case ARM_SMCCC_TRNG_VERSION:
 	case ARM_SMCCC_TRNG_FEATURES:
 	case ARM_SMCCC_TRNG_GET_UUID:

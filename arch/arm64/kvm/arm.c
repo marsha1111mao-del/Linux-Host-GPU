@@ -25,6 +25,8 @@
 #include <linux/psci.h>
 #include <trace/events/kvm.h>
 
+#include <asm/kvm_opencca.h>
+
 #define CREATE_TRACE_POINTS
 #include "trace_arm.h"
 
@@ -194,7 +196,12 @@ static int kvm_arm_default_max_vcpus(void)
 int kvm_arch_set_mmio_region(struct kvm *kvm,
 			     struct kvm_mmio_region *mmio_region)
 {
-	return kvm_set_mmio_region(kvm, mmio_region);
+	int ret;
+
+	mutex_lock(&kvm->arch.gpu_session_lock);
+	ret = kvm_set_mmio_region(kvm, mmio_region);
+	mutex_unlock(&kvm->arch.gpu_session_lock);
+	return ret;
 }
 
 // int kvm_arch_set_irq_pass(struct kvm *kvm, struct kvm_irq_pass *irq_pass)
@@ -212,6 +219,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	int ret;
 
 	mutex_init(&kvm->arch.config_lock);
+	mutex_init(&kvm->arch.gpu_session_lock);
 
 #ifdef CONFIG_LOCKDEP
 	/* Clue in lockdep that the config_lock must be taken inside kvm->lock */
@@ -316,8 +324,10 @@ static void kvm_destroy_mpidr_data(struct kvm *kvm)
 
 void kvm_arch_pre_destroy_vm(struct kvm *kvm)
 {
+	mutex_lock(&kvm->arch.gpu_session_lock);
 	pmthor_gpu_put_vm_session(kvm->arch.gpu_session);
 	kvm->arch.gpu_session = NULL;
+	mutex_unlock(&kvm->arch.gpu_session_lock);
 }
 
 /**
@@ -328,6 +338,8 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 {
 	bitmap_free(kvm->arch.pmu_filter);
 	free_cpumask_var(kvm->arch.supported_cpus);
+
+	kvm_opencca_vm_free(kvm);
 
 	kvm_vgic_destroy(kvm);
 
@@ -1822,6 +1834,7 @@ long kvm_arch_vcpu_ioctl(struct file *filp, unsigned int ioctl,
 	long r;
 
 	switch (ioctl) {
+
 	case KVM_ARM_VCPU_INIT: {
 		struct kvm_vcpu_init init;
 
@@ -1991,6 +2004,27 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	struct kvm_device_attr attr;
 
 	switch (ioctl) {
+	case KVM_ARM_GPU_CONTEXT: {
+		struct kvm_arm_gpu_context request;
+		int ret;
+
+		if (copy_from_user(&request, argp, sizeof(request)))
+			return -EFAULT;
+		mutex_lock(&kvm->arch.gpu_session_lock);
+		if (!kvm_is_realm(kvm) || !kvm->arch.realm.rd ||
+		    READ_ONCE(kvm->arch.realm.state) != REALM_STATE_ACTIVE)
+			ret = -EOPNOTSUPP;
+		else
+			ret = pmthor_gpu_native_context(&kvm->arch.gpu_session,
+				virt_to_phys(kvm->arch.realm.rd), &request);
+		mutex_unlock(&kvm->arch.gpu_session_lock);
+		/* A committed action survives a failed userspace copy. QUERY with
+		 * epoch zero reconciles it without minting another generation.
+		 */
+		if (copy_to_user(argp, &request, sizeof(request)))
+			return -EFAULT;
+		return ret;
+	}
 	case KVM_CREATE_IRQCHIP: {
 		int ret;
 		if (!vgic_present)

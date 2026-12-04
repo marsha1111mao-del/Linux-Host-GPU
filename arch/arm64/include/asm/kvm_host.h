@@ -362,6 +362,7 @@ struct kvm_arch {
 	struct kvm_smccc_features smccc_feat;
 	struct maple_tree smccc_filter;
 	struct pmthor_gpu_session *gpu_session;
+	struct mutex gpu_session_lock;
 
 	/*
 	 * Emulated CPU ID registers per VM

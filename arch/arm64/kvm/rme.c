@@ -6,6 +6,7 @@
 #include <linux/kvm_host.h>
 #include <linux/hugetlb.h>
 #include <linux/xarray.h>
+#include <linux/pmthor_gpu.h>
 
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_mmu.h>
@@ -23,13 +24,23 @@ void kvm_arch_gmem_pre_release(struct kvm *kvm)
 {
 	struct arm_smccc_res result;
 
-	if (!kvm_is_realm(kvm) || !READ_ONCE(kvm->arch.gpu_session))
+	if (!kvm_is_realm(kvm))
 		return;
+	mutex_lock(&kvm->arch.gpu_session_lock);
+	if (!kvm->arch.gpu_session)
+		goto out;
+	if (pmthor_gpu_session_native(kvm->arch.gpu_session)) {
+		if (pmthor_gpu_prepare_vm_release(kvm->arch.gpu_session))
+			pr_err_ratelimited("Native GPU context retained before guest_memfd release\n");
+		goto out;
+	}
 	arm_smccc_1_1_smc(SMC_RMI_OPENCCA_GPU_PM,
 			  RMI_OPENCCA_GPU_RELEASE, 0, 0, 0, 0, 0, 0, &result);
 	if (result.a0 != RMI_SUCCESS)
 		pr_err_ratelimited("RMM GPU release failed before guest_memfd release: %lu\n",
 				   result.a0);
+out:
+	mutex_unlock(&kvm->arch.gpu_session_lock);
 }
 
 void kvm_realm_xshm_wake(phys_addr_t target_rd)
